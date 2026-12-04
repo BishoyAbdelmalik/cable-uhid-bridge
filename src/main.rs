@@ -74,6 +74,10 @@ async fn main() -> Result<()> {
     println!("   Awaiting WebAuthn requests...\n");
 
     let mut engine = BridgeEngine::new();
+    if is_env_flag_enabled(std::env::var("CABLE_DROP_ALLOW_LIST").ok().as_deref()) {
+        engine.drop_allow_list = true;
+        println!("CABLE_DROP_ALLOW_LIST enabled: sign-in requests are sent to the phone without an allowList.\n");
+    }
 
     loop {
         match token.read_event() {
@@ -179,11 +183,39 @@ async fn handle_cable_transaction(
     let bridge_ui = BridgeUi::new(rp_id.to_string());
     let ui_clone = bridge_ui.clone();
     let data_vec = data.to_vec();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut cancel_tx = Some(cancel_tx);
 
     let cable_task = tokio::spawn(async move {
-        let mut tunnel = connect_cable_tunnel(req_type, &ui_clone).await?;
-        let resp = tunnel.transmit_cbor(&data_vec, &ui_clone).await?;
-        Ok::<Vec<u8>, anyhow::Error>(resp)
+        let mut tunnel = tokio::select! {
+            res = connect_cable_tunnel(req_type, &ui_clone) => res?,
+            _ = &mut cancel_rx => {
+                return Err(anyhow::anyhow!("caBLE session cancelled before tunnel connected"));
+            }
+        };
+
+        let resp_res = tokio::select! {
+            res = tunnel.transmit_cbor(&data_vec, &ui_clone) => Some(res),
+            _ = &mut cancel_rx => None,
+        };
+
+        // Send the encrypted caBLE Shutdown frame (0x00) immediately so mobile
+        // authenticators (e.g. Microsoft Authenticator on Android) terminate
+        // the connection right away instead of hanging for 30-60 seconds.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tunnel.send_shutdown()).await;
+
+        // Complete the WebSocket close handshake asynchronously so we do not add
+        // round-trip latency before returning the CTAP response to the browser.
+        tokio::spawn(async move {
+            tunnel.finish_close().await;
+        });
+
+        match resp_res {
+            Some(Ok(resp)) => Ok::<Vec<u8>, anyhow::Error>(resp),
+            Some(Err(e)) => Err(e.into()),
+            None => Err(anyhow::anyhow!("caBLE session cancelled")),
+        }
     });
 
     let mut last_keepalive = std::time::Instant::now();
@@ -208,7 +240,9 @@ async fn handle_cable_transaction(
 
         if bridge_ui.is_cancelled() {
             info!("caBLE session cancelled by user via UI modal");
-            cable_task.abort();
+            if let Some(tx) = cancel_tx.take() {
+                let _ = tx.send(());
+            }
             break TransactionResult::UserCancelled;
         }
 
@@ -227,7 +261,9 @@ async fn handle_cable_transaction(
                             "Host cancelled WebAuthn session on channel {:?} via CTAPHID_CANCEL",
                             in_ch
                         );
-                        cable_task.abort();
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
                         break TransactionResult::HostCancelled;
                     }
                 }
@@ -238,7 +274,9 @@ async fn handle_cable_transaction(
                             in_ch
                         );
                         let _ = token.handle_init(in_ch, &in_data);
-                        cable_task.abort();
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
                         break TransactionResult::HostReset;
                     } else {
                         // Init on broadcast or different channel (e.g. concurrent background scan)
@@ -264,6 +302,16 @@ async fn handle_cable_transaction(
         match action {
             EngineCborAction::SendResponse(resp) => {
                 bridge_ui.notify_done();
+                if let Some(flags) = extract_auth_data_flags(&resp) {
+                    debug!(
+                        "Response authData flags 0x{:02x}: UP={} UV={} backup-eligible={} backed-up={}",
+                        flags,
+                        flags & 0x01 != 0,
+                        flags & 0x04 != 0,
+                        flags & 0x08 != 0,
+                        flags & 0x10 != 0
+                    );
+                }
                 if is_make_cred {
                     info!(
                         "Received created credential ({} bytes) from phone!",
@@ -283,6 +331,16 @@ async fn handle_cable_transaction(
                     let cred_id_hex = extract_assertion_credential_id(&resp)
                         .map(|id| hex::encode(&id))
                         .unwrap_or_else(|| "unspecified (discoverable passkey)".to_string());
+                    if let Some(handle) = extract_assertion_user_handle(&resp) {
+                        debug!(
+                            "Assertion user handle ({} bytes): {}",
+                            handle.len(),
+                            String::from_utf8(handle.clone())
+                                .unwrap_or_else(|_| hex::encode(&handle))
+                        );
+                    } else {
+                        debug!("Assertion carries no user handle");
+                    }
                     println!("\n✅ Successfully authenticated with phone passkey!");
                     println!("   Authenticated Credential ID: {}", cred_id_hex);
                     println!("   Relying Party: {}\n", rp_id);
@@ -304,5 +362,28 @@ async fn handle_cable_transaction(
         }
     } else {
         bridge_ui.close();
+    }
+}
+
+fn is_env_flag_enabled(val: Option<&str>) -> bool {
+    val.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_env_flag_enabled;
+
+    #[test]
+    fn test_is_env_flag_enabled() {
+        assert!(is_env_flag_enabled(Some("1")));
+        assert!(is_env_flag_enabled(Some("true")));
+        assert!(is_env_flag_enabled(Some("TRUE")));
+        assert!(is_env_flag_enabled(Some(" yes ")));
+        assert!(!is_env_flag_enabled(None));
+        assert!(!is_env_flag_enabled(Some("")));
+        assert!(!is_env_flag_enabled(Some("0")));
+        assert!(!is_env_flag_enabled(Some("false")));
+        assert!(!is_env_flag_enabled(Some("no")));
     }
 }

@@ -18,6 +18,22 @@ Linux browsers (particularly Firefox) and `libfido2` CLI tools do not implement 
 
 If a physical USB security key (such as a YubiKey) is plugged in at the same time, both devices are polled concurrently by the browser. Using either one cancels the pending request on the other via `CTAP2_ERR_KEEPALIVE_CANCEL` (`0x2D`).
 
+### Accounts with several security keys
+
+When an account has several registered keys (for example two YubiKeys and a phone passkey), the browser first probes the token silently with the full `allowList` and then asks only for the first credential. The bridge cannot know which credentials live on the phone, so it remembers the probed list and forwards all of them to the phone, which signs with the one it holds.
+
+Some sites name a single credential that the phone does not hold. Setting `CABLE_DROP_ALLOW_LIST=1` in the daemon's environment forwards sign-in requests without the `allowList`, so the phone offers whichever discoverable passkey it has for the site. The site still has to accept that passkey for the signed-in account.
+
+To set it for the systemd user service:
+
+```bash
+systemctl --user edit cable-uhid-bridge
+# add:
+#   [Service]
+#   Environment=CABLE_DROP_ALLOW_LIST=1
+systemctl --user restart cable-uhid-bridge
+```
+
 Tested with iOS (iCloud Keychain / Face ID) and Android (Google Password Manager) on GitHub, Google Accounts, and WebAuthn.io.
 
 ## Installation
@@ -45,6 +61,28 @@ Download the `.deb` package from the [latest release](https://github.com/baseman
 sudo apt install ./cable-uhid-bridge_*_amd64.deb
 systemctl --user enable --now cable-uhid-bridge
 ```
+
+### Fedora / AlmaLinux (RPM)
+
+There is no prebuilt RPM; build one from a git checkout with `contrib/build-rpm.sh`. It targets Fedora and AlmaLinux / RHEL-compatible 9 and 10 (with EPEL), and uses the distribution's Rust toolchain and `cargo-rpm-macros`:
+
+```bash
+git clone https://github.com/baseman70/cable-uhid-bridge.git
+cd cable-uhid-bridge
+
+# Build dependencies (uses sudo; enables EPEL and CRB on EL9/EL10)
+./contrib/rpm/install-build-deps.sh
+
+# Binary and source RPMs are written to target/rpm/RPMS and target/rpm/SRPMS
+./contrib/build-rpm.sh
+
+sudo dnf install target/rpm/RPMS/*/cable-uhid-bridge-[0-9]*.rpm
+systemctl --user enable --now cable-uhid-bridge
+```
+
+Rust crates are bundled with `cargo vendor`, which is the only build step that needs network access. Extra arguments are passed to `rpmbuild`, for example `./contrib/build-rpm.sh --without check` to skip the unit tests.
+
+The package installs the binary to `/usr/bin`, the systemd user unit, the `uhid` udev rule and the `modules-load.d` entry, and loads `uhid` on installation.
 
 ### Install Script (Arch, Debian, Ubuntu, Fedora)
 
@@ -105,6 +143,10 @@ Run the daemon in the foreground with debug logging:
 systemctl --user stop cable-uhid-bridge
 RUST_LOG=debug cable-uhid-bridge
 ```
+
+At debug level the daemon logs each `GetAssertion` request with its `allowList`, whether the list was expanded from a silent probe, the reason a phone transaction failed, the authenticator data flags (user verification, backup-eligible, backed-up), and the user handle returned by the phone. This is usually enough to tell whether a failed sign-in is caused by the site not offering the phone's credential, the phone not holding it, or the site rejecting the answer.
+
+These logs contain credential IDs and account identifiers. Redact them before sharing.
 
 ## Window Manager Configuration
 
